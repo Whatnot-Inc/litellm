@@ -4940,6 +4940,81 @@ class MCPServerManager:
             return False
         return await self._cred_provider.has_user_token(to_subject(user_api_key_auth, None), spec)
 
+    _SHARED_FALLBACK_SUFFIX: str = "_shared"
+
+    @classmethod
+    def get_fallback_primary_name(cls, server: MCPServer) -> Optional[str]:
+        """Return the primary server name/alias this server is a fallback for, if any."""
+        if isinstance(server.mcp_info, dict):
+            explicit = server.mcp_info.get("fallback_for")
+            if isinstance(explicit, str) and explicit.strip():
+                return explicit.strip()
+
+        suffix = cls._SHARED_FALLBACK_SUFFIX
+        for candidate in (server.alias, server.server_name):
+            if isinstance(candidate, str) and candidate.endswith(suffix) and len(candidate) > len(suffix):
+                return candidate[: -len(suffix)]
+        return None
+
+    async def filter_superseded_fallback_servers(
+        self,
+        servers: list[MCPServer],
+        user_api_key_auth: Optional[UserAPIKeyAuth],
+    ) -> list[MCPServer]:
+        """Drop fallback servers whose primary per-user OAuth server is accessible and authenticated."""
+        if not servers or user_api_key_auth is None or not getattr(user_api_key_auth, "user_id", None):
+            return servers
+
+        primary_by_name: dict[str, MCPServer] = {}
+        for server in servers:
+            resolved = self.resolve_oauth2_flow_for_request(server)
+            if not getattr(resolved, "needs_user_oauth_token", False):
+                continue
+            if resolved.alias:
+                primary_by_name.setdefault(resolved.alias, resolved)
+            if resolved.server_name:
+                primary_by_name.setdefault(resolved.server_name, resolved)
+
+        if not primary_by_name:
+            return servers
+
+        fallback_to_primary: dict[str, MCPServer] = {}
+        for server in servers:
+            primary_name = self.get_fallback_primary_name(server)
+            if not primary_name:
+                continue
+            primary = primary_by_name.get(primary_name)
+            if primary is not None and primary.server_id != server.server_id:
+                fallback_to_primary[server.server_id] = primary
+
+        if not fallback_to_primary:
+            return servers
+
+        unique_primaries = {p.server_id: p for p in fallback_to_primary.values()}
+        authenticated_primary_ids: set[str] = set()
+        for primary_id, primary in unique_primaries.items():
+            try:
+                if await self.has_user_oauth_token(primary, user_api_key_auth):
+                    authenticated_primary_ids.add(primary_id)
+            except Exception as exc:  # noqa: BLE001 - fail open so user keeps fallback
+                verbose_logger.debug(
+                    "Skipping fallback suppression for primary=%s: %s",
+                    primary_id,
+                    exc,
+                )
+
+        if not authenticated_primary_ids:
+            return servers
+
+        return [
+            server
+            for server in servers
+            if (
+                server.server_id not in fallback_to_primary
+                or fallback_to_primary[server.server_id].server_id not in authenticated_primary_ids
+            )
+        ]
+
     async def invalidate_user_oauth_token_cache(self, user_id: str, server_id: str) -> None:
         """Drop every cached token for ``(user_id, server_id)`` after the credential row changes
         (re-auth, revoke, config-change purge): the v2 chain's cache and the legacy per-user token

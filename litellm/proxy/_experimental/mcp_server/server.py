@@ -1492,6 +1492,11 @@ if MCP_AVAILABLE:
                 mcp_servers=mcp_servers,
                 allowed_mcp_servers=allowed_mcp_servers,
             )
+        else:
+            allowed_mcp_servers = await global_mcp_server_manager.filter_superseded_fallback_servers(
+                allowed_mcp_servers,
+                user_api_key_auth,
+            )
 
         return allowed_mcp_servers
 

@@ -909,6 +909,12 @@ if MCP_AVAILABLE:
             "servers the team has access to plus globally available (allow_all_keys) servers. "
             "Used by the Create Key UI to show team-scoped MCP servers.",
         ),
+        include_fallbacks: Optional[bool] = Query(
+            None,
+            description="When false, omit fallback servers (e.g. `<name>_shared` or `mcp_info.fallback_for`) "
+            "whose primary per-user OAuth server is already authenticated for the caller. "
+            "Defaults to true for full proxy admins and false for other callers.",
+        ),
     ):
         """
         Get all of the configured mcp servers for the user in the db with their associated teams
@@ -964,6 +970,29 @@ if MCP_AVAILABLE:
         else:
             servers = await _resolve_accessible_mcp_servers(user_api_key_dict)
             redacted_mcp_servers = _redact_mcp_credentials_list(servers)
+            should_include_fallbacks = (
+                include_fallbacks if include_fallbacks is not None else _user_is_full_admin(user_api_key_dict)
+            )
+            if not should_include_fallbacks and redacted_mcp_servers:
+                registry_servers = [
+                    s
+                    for table in redacted_mcp_servers
+                    if (s := global_mcp_server_manager.get_mcp_server_by_id(table.server_id)) is not None
+                ]
+                if registry_servers:
+                    kept_ids = {
+                        s.server_id
+                        for s in await global_mcp_server_manager.filter_superseded_fallback_servers(
+                            registry_servers,
+                            user_api_key_dict,
+                        )
+                    }
+                    registry_ids = {s.server_id for s in registry_servers}
+                    redacted_mcp_servers = [
+                        table
+                        for table in redacted_mcp_servers
+                        if table.server_id not in registry_ids or table.server_id in kept_ids
+                    ]
 
         # augment the mcp servers with public status
         if litellm.public_mcp_servers is not None:
